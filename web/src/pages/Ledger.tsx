@@ -1,6 +1,7 @@
 import { motion } from "framer-motion";
 import { ArrowUpRight, Download, Zap } from "lucide-react";
 import { useMemo, useRef, useState } from "react";
+import { HistoryNote } from "@/components/HistoryNote";
 import { ChainBadge, Footnote, PageHead, Skeleton, StateCard } from "@/components/kit";
 import { LANES, SYMBOL, laneByChain, laneByKey, txUrl } from "@/lib/config";
 import { fmtAmt, short } from "@/lib/format";
@@ -42,7 +43,7 @@ function latencyOf(e: Ev, transfers: Map<string, TransferView>): number | undefi
 }
 
 export function Ledger() {
-  const { events, transfers, isLoading, isError } = useEvents();
+  const { events, transfers, history, isLoading, isError } = useEvents();
   const [chain, setChain] = useState<string>("all");
   const [group, setGroup] = useState<Group>("all");
   const [limit, setLimit] = useState(40);
@@ -87,6 +88,8 @@ export function Ledger() {
         </div>
       </div>
 
+      <HistoryNote history={history} />
+
       {isLoading ? (
         <div className="card stack">{Array.from({ length: 6 }).map((_, i) => <Skeleton key={i} h={28} />)}</div>
       ) : isError ? (
@@ -120,7 +123,7 @@ export function Ledger() {
           {rows.length > limit && <div style={{ padding: "8px 0 18px" }}><button className="btn small" onClick={() => setLimit((l) => l + 40)}>Show more ({rows.length - limit} left)</button></div>}
         </div>
       )}
-      <Footnote>The feed is read straight from the chains' logs. Times come from block timestamps and can be off by about a second between chains. "Speed" is from the spend to the grant landing.</Footnote>
+      <Footnote>The feed comes straight from the chains' logs: older entries are saved with the site, newer ones are read live. Times come from block timestamps and can be off by about a second between chains. "Speed" is from the spend to the grant landing.</Footnote>
     </>
   );
 }

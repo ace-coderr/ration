@@ -1,9 +1,11 @@
 import { useQuery } from "@tanstack/react-query";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import type { Address, Hex } from "viem";
+import savedHistory from "@/data/history.json";
+import { CHAINS, decodeEvents, deployBlock, matchesDeployment, readChain, safeHead, type Ev, type EvKind, type SavedHistory } from "@/lib/history";
 import { clientFor } from "@/lib/chains";
 import { hubAbi, payableAbi, vaultAbi, erc20Abi } from "@/lib/abi";
-import { HUB, HUB_DEPLOY_BLOCK, LANES, SYSTEM, laneByChain, type LaneCfg } from "@/lib/config";
+import { HUB, LANES, SYSTEM, laneByChain, laneByKey, type LaneCfg } from "@/lib/config";
 
 // ---------------------------------------------------------------- snapshot
 
@@ -165,101 +167,57 @@ export function useStale(): boolean {
 
 // ---------------------------------------------------------------- events
 
-export type EvKind =
-  | "spent" | "released" | "granted" | "reset"
-  | "closed" | "epochClosing" | "reissued" | "spenderSet" | "requested" | "hubReleased" | "granting" | "done" | "expired" | "epochStarted";
+export type { Ev, EvKind };
 
-export interface Ev {
-  id: string;
-  chain: string; // lane key or "lasna"
-  kind: EvKind;
-  block: bigint;
-  tx: Hex;
-  logIndex: number;
-  ts: number;
-  args: Record<string, any>;
+interface ChainState {
+  next: bigint; // first block not read yet
+  ts: number; // everything up to this time has been read
+  failed: boolean; // the latest live read didn't finish
+  job?: Promise<void>;
 }
 
-interface Store {
-  events: Map<string, Ev>;
-  last: Map<string, bigint>; // chain -> last block scanned
-  blockTs: Map<string, number>;
-  listeners: Set<(fresh: Ev[]) => void>;
-  loaded: boolean;
-}
+const saved = savedHistory as unknown as SavedHistory;
+const usable = matchesDeployment(saved);
 
-const store: Store = { events: new Map(), last: new Map(), blockTs: new Map(), listeners: new Set(), loaded: false };
-
-async function scan(chain: string, address: Address, abi: any, from: bigint, normalize: (log: any) => Omit<Ev, "id" | "chain"> | null): Promise<Ev[]> {
-  const c = clientFor(chain);
-  const latest = await c.getBlockNumber();
-  const start = store.last.has(chain) ? store.last.get(chain)! + 1n : from;
-  if (start > latest) return [];
-  const out: Ev[] = [];
-  let step = chain === "lasna" ? 40_000n : 2_000n;
-  let cur = start;
-  while (cur <= latest) {
-    const to = cur + step - 1n > latest ? latest : cur + step - 1n;
-    try {
-      const logs = await c.getContractEvents({ address, abi, fromBlock: cur, toBlock: to });
-      for (const l of logs) {
-        const n = normalize(l);
-        if (n) out.push({ ...n, id: `${chain}:${l.transactionHash}:${l.logIndex}`, chain });
-      }
-      cur = to + 1n;
-    } catch (e) {
-      if (step <= 500n) throw e;
-      step = step / 2n;
-    }
-  }
-  store.last.set(chain, latest);
-  return out;
-}
-
-async function hubTs(block: bigint): Promise<number> {
-  const k = block.toString();
-  const hit = store.blockTs.get(k);
-  if (hit) return hit;
-  const b = await clientFor("lasna").getBlock({ blockNumber: block });
-  const t = Number(b.timestamp);
-  store.blockTs.set(k, t);
-  return t;
-}
-
-const VAULT_KINDS: Record<string, EvKind> = { Spent: "spent", Released: "released", Granted: "granted", EpochReset: "reset", EpochClosed: "closed", SpenderSet: "spenderSet" };
-const HUB_KINDS: Record<string, EvKind> = {
-  TransferRequested: "requested", TransferReleased: "hubReleased", TransferGranting: "granting",
-  TransferDone: "done", TransferExpired: "expired", EpochStarted: "epochStarted",
-  EpochClosing: "epochClosing", ResetReissued: "reissued",
+// The store starts from the history saved with the site, so pages have it before any RPC call.
+const store = {
+  events: new Map<string, Ev>(usable ? decodeEvents(saved.events).map((e) => [e.id, e]) : []),
+  chains: new Map<string, ChainState>(
+    CHAINS.map((k) => {
+      const t = usable ? saved.through[k] : undefined;
+      return [k, { next: t ? BigInt(t.block) + 1n : deployBlock(k), ts: t?.ts ?? 0, failed: false }];
+    }),
+  ),
+  listeners: new Set<(fresh: Ev[]) => void>(),
 };
 
-export async function refreshEvents(): Promise<Ev[]> {
-  const fresh: Ev[] = [];
-  const jobs = [
-    ...LANES.map((lane) =>
-      scan(lane.key, lane.vault, vaultAbi, BigInt(lane.deployBlock), (l) => {
-        const kind = VAULT_KINDS[l.eventName as string];
-        if (!kind) return null;
-        return { kind, block: l.blockNumber!, tx: l.transactionHash!, logIndex: l.logIndex!, ts: l.args.timestamp !== undefined ? Number(l.args.timestamp) : 0, args: l.args };
-      }),
-    ),
-    scan("lasna", HUB, hubAbi, BigInt(HUB_DEPLOY_BLOCK), (l) => {
-      const kind = HUB_KINDS[l.eventName as string];
-      if (!kind) return null;
-      return { kind, block: l.blockNumber!, tx: l.transactionHash!, logIndex: l.logIndex!, ts: 0, args: l.args };
-    }),
-  ];
-  const results = await Promise.allSettled(jobs);
-  for (const r of results) if (r.status === "fulfilled") fresh.push(...r.value);
-  // hub events carry no timestamp: read their blocks
-  const needTs = [...new Set(fresh.filter((e) => e.chain === "lasna").map((e) => e.block))];
-  await Promise.all(needTs.map(async (b) => { try { await hubTs(b); } catch { /* retried next poll */ } }));
-  for (const e of fresh) if (e.chain === "lasna") e.ts = store.blockTs.get(e.block.toString()) ?? 0;
-  const added = fresh.filter((e) => !store.events.has(e.id) && (e.chain !== "lasna" || e.ts > 0));
-  for (const e of added) store.events.set(e.id, e);
-  store.loaded = true;
-  if (added.length) store.listeners.forEach((fn) => fn(added));
-  return added;
+/** Reads one chain forward from where it got to. Only one read per chain runs at a time. */
+function refreshChain(chain: string): Promise<void> {
+  const st = store.chains.get(chain)!;
+  st.job ??= (async () => {
+    try {
+      const head = await safeHead(chain);
+      if (head.block >= st.next) {
+        await readChain(chain, st.next, head.block, (found, next) => {
+          const added = found.filter((e) => !store.events.has(e.id));
+          for (const e of added) store.events.set(e.id, e);
+          st.next = next; // progress is kept even if a later chunk fails
+          if (added.length) store.listeners.forEach((fn) => fn(added));
+        });
+      }
+      st.ts = Math.max(st.ts, head.ts);
+      st.failed = false;
+    } catch {
+      st.failed = true; // keep what was read; the next poll continues from st.next
+    } finally {
+      st.job = undefined;
+    }
+  })();
+  return st.job;
+}
+
+export async function refreshEvents(): Promise<void> {
+  await Promise.all(CHAINS.map(refreshChain));
 }
 
 export function onNewEvents(fn: (fresh: Ev[]) => void): () => void {
@@ -269,19 +227,41 @@ export function onNewEvents(fn: (fresh: Ev[]) => void): () => void {
 
 export const sortEvents = (a: Ev, b: Ev) => (a.ts !== b.ts ? a.ts - b.ts : a.block !== b.block ? (a.block < b.block ? -1 : 1) : a.logIndex - b.logIndex);
 
+export interface HistoryStatus {
+  upTo: number; // every vault chain has been read at least up to this time
+  current: boolean; // that is recent enough to call the history live
+  failed: string[]; // chains whose latest live read didn't finish
+}
+
+function readStore(): { events: Ev[]; history: HistoryStatus } {
+  const states = [...store.chains.entries()];
+  const oldest = Math.min(...states.map(([, s]) => s.ts));
+  return {
+    events: [...store.events.values()].sort(sortEvents),
+    history: {
+      upTo: Math.min(...LANES.map((l) => store.chains.get(l.key)!.ts)),
+      current: Date.now() / 1000 - oldest < 180,
+      failed: states.filter(([, s]) => s.failed).map(([k]) => laneByKey(k)?.short ?? "Lasna"),
+    },
+  };
+}
+
 export function useEvents() {
   const q = useQuery({
     queryKey: ["events"],
     queryFn: async () => {
-      await refreshEvents();
-      return [...store.events.values()].sort(sortEvents);
+      // don't hold the page for a long catch-up: show what there is, and the next poll adds the rest
+      await Promise.race([refreshEvents(), new Promise((r) => setTimeout(r, 1500))]);
+      return readStore();
     },
+    initialData: readStore,
+    initialDataUpdatedAt: 0,
     refetchInterval: 4000,
-    retry: 2,
-    placeholderData: (prev) => prev,
   });
-  const events = q.data ?? [];
-  return { events, transfers: deriveTransfers(events), isLoading: q.isLoading, isError: q.isError && !q.data };
+  const { events, history } = q.data;
+  const transfers = useMemo(() => deriveTransfers(events), [events]);
+  // "loading" only if there is nothing saved to show yet
+  return { events, transfers, history, isLoading: events.length === 0 && !history.current && !history.failed.length, isError: events.length === 0 && history.failed.length > 0 };
 }
 
 // ---------------------------------------------------------------- transfers

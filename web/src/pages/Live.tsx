@@ -7,6 +7,7 @@ import { Gauge } from "@/components/Gauge";
 import { LaneBoard } from "@/components/LaneBoard";
 import { Footnote, PageHead, Rise, Seg, Skeleton, Stagger, Stamp, StateCard, ChainBadge, Ticker } from "@/components/kit";
 import { DemoSpend } from "@/components/DemoSpend";
+import { HistoryNote } from "@/components/HistoryNote";
 import { LANES, SYMBOL, laneByKey, txUrl } from "@/lib/config";
 import { clientFor } from "@/lib/chains";
 import { vaultAbi } from "@/lib/abi";
@@ -143,7 +144,7 @@ function SpendPanel() {
 }
 
 function Transfers() {
-  const { transfers, isLoading } = useEvents();
+  const { transfers, history, isLoading } = useEvents();
   if (isLoading) return <Skeleton h={90} r={20} />;
   const rows = transfers.slice(0, 5);
   if (!rows.length) {
@@ -152,6 +153,7 @@ function Transfers() {
   return (
     <div className="card stack">
       <h2 className="h2">Recent transfers</h2>
+      <HistoryNote history={history} />
       {rows.map((t) => {
         const a = laneByKey(t.fromKey), b = laneByKey(t.toKey);
         return (

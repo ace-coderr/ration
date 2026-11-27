@@ -1,5 +1,5 @@
 import { LANES } from "./config";
-import type { Ev } from "@/state/data";
+import type { Ev } from "./history";
 
 export interface EpochCheck {
   epoch: number;

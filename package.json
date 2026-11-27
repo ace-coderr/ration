@@ -8,6 +8,7 @@
     "prove-loop": "tsx scripts/prove-loop.ts",
     "mcp-smoke": "tsx scripts/mcp-smoke.ts",
     "seed": "tsx scripts/seed.ts",
+    "snapshot": "tsx --tsconfig web/tsconfig.json web/scripts/snapshot-history.ts",
     "deploy:web": "pnpm --filter ration-web build && wrangler deploy"
   },
   "devDependencies": {
